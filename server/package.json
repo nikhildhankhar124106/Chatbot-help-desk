@@ -20,7 +20,7 @@
     "@fastify/helmet": "^13.0.2",
     "@fastify/multipart": "^9.4.0",
     "@fastify/static": "^9.0.0",
-    "@qdrant/js-client-rest": "^1.17.0",
+    "@qdrant/js-client-rest": "1.17.0",
     "axios": "^1.15.2",
     "better-sqlite3": "^12.8.0",
     "cheerio": "^1.2.0",
