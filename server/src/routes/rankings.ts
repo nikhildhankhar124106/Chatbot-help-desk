@@ -69,7 +69,7 @@ export async function rankingsRoute(app: FastifyInstance) {
   app.get("/rankings", async (request, reply) => {
     const q = request.query as Record<string, any>;
     const page = Math.max(1, parseInt(q.page ?? "1", 10));
-    const limit = Math.min(50, parseInt(q.limit ?? "20", 10));
+    const limit = Math.min(200, parseInt(q.limit ?? "20", 10));
     const offset = (page - 1) * limit;
 
     const sort = q.sort || "nirf_rank";

@@ -91,13 +91,13 @@ export async function getEmbeddings(texts: string[], maxRetries = 4): Promise<nu
   if (process.env.GEMINI_API_KEY) {
     try {
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:batchEmbedContents?key=${process.env.GEMINI_API_KEY}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents?key=${process.env.GEMINI_API_KEY}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             requests: texts.map((t) => ({
-              model: "models/text-embedding-004",
+              model: "models/gemini-embedding-001",
               content: { parts: [{ text: t }] },
               outputDimensionality: 768,
             })),
@@ -109,7 +109,7 @@ export async function getEmbeddings(texts: string[], maxRetries = 4): Promise<nu
         const data = (await res.json()) as { embeddings?: { values: number[] }[] };
         if (data.embeddings && data.embeddings.length > 0) {
           logApiUsage({
-            model: "google/text-embedding-004",
+            model: "google/gemini-embedding-001",
             endpointType: "embedding",
             totalTokens: texts.reduce((acc, t) => acc + Math.ceil(t.length / 4), 0),
             metadata: { texts_count: texts.length, provider: "gemini" },

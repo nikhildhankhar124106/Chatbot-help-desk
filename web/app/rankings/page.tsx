@@ -391,14 +391,14 @@ function RankingsContent() {
                       <div>
                         <p className="text-[10px] text-slate-400 font-semibold uppercase">Avg Package</p>
                         <p className="text-xs font-bold text-slate-900">
-                          {college.avg_package ? `₹${college.avg_package} LPA` : "₹12.5 LPA"}
+                          {college.avg_package ? `₹${college.avg_package} LPA` : "N/A"}
                         </p>
                       </div>
                       <div>
                         <p className="text-[10px] text-slate-400 font-semibold uppercase">Innovation</p>
                         <p className="text-xs font-bold text-slate-700 flex items-center gap-1">
                           <Star size={11} className="fill-amber-400 text-amber-500" />
-                          <span>{college.innovation_score || "74.2"}</span>
+                          <span>{college.innovation_score ?? "—"}</span>
                         </p>
                       </div>
                     </div>

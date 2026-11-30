@@ -10,8 +10,9 @@ export type SearchResult = {
 export async function searchWeb(query: string): Promise<SearchResult[]> {
   const apiKey = process.env.TAVILY_API_KEY;
 
-  if (!apiKey) {
-    console.warn("TAVILY_API_KEY is missing. Web search skipped.");
+  // Treat missing or placeholder keys as not configured
+  if (!apiKey || apiKey.startsWith("your_") || apiKey === "your_tavily_api_key") {
+    console.warn("TAVILY_API_KEY is missing or placeholder. Web search skipped.");
     return [];
   }
 

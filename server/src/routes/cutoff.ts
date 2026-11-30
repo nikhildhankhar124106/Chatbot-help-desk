@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { generateChatCompletion } from "../llm/openai.js";
+import { generateChatCompletion, getFastModel } from "../llm/openai.js";
 import { sql } from "../lib/db.js";
 import { searchWeb } from "../lib/search.js";
 
@@ -47,13 +47,18 @@ export async function cutoffRoute(app: FastifyInstance) {
       const lowerBound = Math.round(rank * 0.8);
       const upperBound = Math.round(rank * 1.5); 
 
-      let retrievedCutoffs = await sql`
-        SELECT college, branch, exam_type, closing_rank, category
-        FROM college_cutoffs
-        WHERE exam_type = ${examType}
-        AND closing_rank BETWEEN ${lowerBound} AND ${upperBound}
-        LIMIT 40
-      `;
+      let retrievedCutoffs: any[] = [];
+      try {
+        retrievedCutoffs = await sql`
+          SELECT college, branch, exam_type, closing_rank, category
+          FROM college_cutoffs
+          WHERE exam_type = ${examType}
+          AND closing_rank BETWEEN ${lowerBound} AND ${upperBound}
+          LIMIT 40
+        `;
+      } catch (dbErr) {
+        console.warn("[Predictor] DB query failed (continuing without DB data):", (dbErr as Error).message || dbErr);
+      }
 
       // ── Step 1b: Web Search Fallback (Improve Recall) ─────────────────────
       let webContext = "";
@@ -64,78 +69,53 @@ export async function cutoffRoute(app: FastifyInstance) {
         webContext = searchResults.map(r => `[Source: ${r.url}] ${r.content}`).join("\n");
       }
 
-      // ── Step 2: Call LLM with Elite Context ────────────────────────────────
+      const hasAnyData = retrievedCutoffs.length > 0 || webContext.length > 0;
+
+      // ── Step 2: Call LLM with Context ────────────────────────────────
       const prompt = `
-        You are an Elite Institutional Admission Intelligence Engine (Neural-V8).
-        Your objective is to provide a high-fidelity admission probability report.
+        You are an Admission Intelligence Engine.
+        Predict the top 10 institutions the user can get into.
 
-        USER ASSESSMENT PROFILE:
-        - Assessment Pathway: ${examType} (${field.toUpperCase()})
-        - Performance Rank: ${rank}
-        - Social Category: ${category}
-        - Gender Identity: ${gender}
-        - Domicile State: ${domicile}
-        - Counseling Quota: ${state}
-        - Budget Capacity (Annual Fee): ₹${budget.toLocaleString()}
-        - Academic Merit (12th): ${boardPercentage || "Not provided"}
+        USER PROFILE:
+        - Exam: ${examType} (${field})
+        - Rank: ${rank}, Category: ${category}, Gender: ${gender}
+        - Domicile: ${domicile}, Quota: ${state}
+        - Budget: ₹${budget.toLocaleString()}/yr
+        - 12th%: ${boardPercentage || "N/A"}
 
-        RETRIEVED INSTITUTIONAL DATA (Ground Truth):
-        ${retrievedCutoffs.length > 0 ? JSON.stringify(retrievedCutoffs) : "No direct database matches."}
+        DB DATA:
+        ${retrievedCutoffs.length > 0 ? JSON.stringify(retrievedCutoffs.slice(0, 15)) : "No DB matches."}
 
-        WEB INTELLIGENCE (Real-time Scraped):
-        ${webContext || "No real-time web data available. Use internal historical archives for 2024 trends."}
+        WEB DATA:
+        ${webContext ? webContext.slice(0, 1200) : "None. Use your knowledge of 2024 cutoffs."}
 
-        TASK:
-        Based on the REAL RETRIEVED DATA and WEB INTELLIGENCE above, predict the top 10 institutions the user has a chance to get into.
+        ${!hasAnyData ? "No live data available — use 2024 historical cutoffs from your training." : ""}
 
-        CRITICAL REQUIREMENT:
-        Group results by COLLEGE. Each college object MUST contain an array of 'courses' (branches) that the user qualifies for.
-
-        For each college, provide:
-        - overall_probability: The likelihood of getting into ANY course at this institution (0-100).
-        - courses: An array of objects, each containing:
-            - name: The branch/program name.
-            - probability: Specific chance for this branch (0-100).
-            - cutoff: The predicted or historical closing rank.
-            - course_highlights: 1-sentence summary of the curriculum or uniqueness.
-        - status: "High", "Moderate", or "Low" based on overall_probability.
-        - Other institutional fields: fees, location, placements, eligibility, citations.
-
-        OUTPUT FORMAT:
-        You MUST output ONLY a valid JSON object with a 'predictions' array:
-        {
-          "predictions": [
-            {
-              "college": "...",
-              "overall_probability": number,
-              "status": "...",
-              "exam": "...",
-              "location": "...",
-              "fees": "...",
-              "placements": "...",
-              "eligibility": "...",
-              "courses": [
-                { "name": "...", "probability": number, "cutoff": number, "course_highlights": "..." }
-              ],
-              "citations": [{"source": "...", "url": "..."}]
-            }
-          ]
-        }
+        Return ONLY valid JSON (no markdown fences). Format:
+        {"predictions":[{"college":"...","overall_probability":0-100,"status":"High|Moderate|Low","exam":"...","location":"...","fees":"...","placements":"...","eligibility":"...","courses":[{"name":"...","probability":0-100,"cutoff":number,"course_highlights":"..."}],"citations":[{"source":"...","url":"..."}]}]}
       `;
 
       const llmResponse = await generateChatCompletion([
-        { role: "system", content: "You are a professional academic advisor. Accuracy is paramount. Group results by institution and list available courses within each. You MUST output a JSON object containing a 'predictions' array." },
+        { role: "system", content: "You are a college admission advisor. Output ONLY valid JSON. Return a JSON object with a 'predictions' array. No markdown, no explanation." },
         { role: "user", content: prompt }
-      ], undefined, 3000, true);
+      ], getFastModel(), 3000, false);
 
-      // Parse LLM response
+      if (!llmResponse || llmResponse.trim().length === 0) {
+        throw new Error("LLM returned an empty response. The model may be overloaded — please try again.");
+      }
+
+      // Parse LLM response (strip markdown fences if present)
+      const cleanedResponse = llmResponse
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```\s*$/i, "")
+        .trim();
       let predictions: any[] = [];
       try {
-        const parsed = JSON.parse(llmResponse);
+        const parsed = JSON.parse(cleanedResponse);
         predictions = parsed.predictions || (Array.isArray(parsed) ? parsed : []);
       } catch (e) {
         console.error("JSON Parse Error, attempting recovery...", e);
-        const match = llmResponse.match(/\[\s*\{.*\}\s*\]/s) || llmResponse.match(/\{\s*"predictions":.*\}/s);
+        const match = cleanedResponse.match(/\{\s*"predictions"[\s\S]*\}/) || cleanedResponse.match(/\[\s*\{[\s\S]*\}\s*\]/);
         if (match) {
           const recovered = JSON.parse(match[0]);
           predictions = recovered.predictions || recovered;
@@ -174,11 +154,15 @@ export async function cutoffRoute(app: FastifyInstance) {
         }
       })();
 
-      // ── Store in Database ──────────────────────────────────────────────────
-      await sql`
-        INSERT INTO predictions (rank, category, exam_type, gender, state, results)
-        VALUES (${rank}, ${category}, ${examType}, ${gender}, ${state}, ${JSON.stringify(predictions)})
-      `;
+      // ── Store in Database (non-fatal if transient DB timeout) ──────────────
+      try {
+        await sql`
+          INSERT INTO predictions (rank, category, exam_type, gender, state, results)
+          VALUES (${rank}, ${category}, ${examType}, ${gender}, ${state}, ${JSON.stringify(predictions)})
+        `;
+      } catch (dbErr) {
+        console.warn("[Predictor] Failed to store prediction in DB (non-fatal):", (dbErr as Error).message || dbErr);
+      }
 
       reply.send({ 
         predictions,
@@ -194,7 +178,11 @@ export async function cutoffRoute(app: FastifyInstance) {
 
     } catch (err) {
       console.error("LLM Prediction Error:", err);
-      return reply.status(500).send({ error: "Failed to generate AI prediction. Please try again." });
+      const message = err instanceof Error ? err.message : "Unknown error";
+      return reply.status(500).send({ error: message.includes("abort") || message.includes("timeout")
+        ? "Prediction timed out — the AI took too long. Please try again."
+        : `Failed to generate AI prediction: ${message}`
+      });
     }
   });
 }

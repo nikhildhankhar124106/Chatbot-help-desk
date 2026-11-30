@@ -108,6 +108,16 @@ export async function chatRoute(app: FastifyInstance) {
       }
       console.log(`[RAG Search] Optimizing query for vector search...`);
 
+      // ── Open SSE stream immediately so ALL errors (retrieval, LLM) go through it ──
+      // This prevents "Failed to fetch" CORS errors on plain-500 responses.
+      reply.raw.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "Access-Control-Allow-Origin": "*",
+      });
+      reply.hijack();
+
       // ── Rankings Context Injection (Parallel) ───────────────────────
       const rankingsPromise = (async () => {
         let context = "";
@@ -579,15 +589,6 @@ ${respondInstruction || ""}`,
 
       const stream = await generateStream(messages);
 
-      // SSE headers
-      reply.raw.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "Access-Control-Allow-Origin": "*",
-      });
-
-      reply.hijack();
       const reader = stream?.getReader();
       const decoder = new TextDecoder();
       let assistantReply = "";
@@ -735,11 +736,16 @@ ${respondInstruction || ""}`,
     } catch (err: any) {
       console.error("CHAT ERROR:", err);
       try {
-        if (!reply.raw.headersSent) {
-          reply.status(500).send({ error: err.message || "Internal server error" });
+        const errMsg = err instanceof Error ? err.message : "Unknown error";
+        // SSE is always open by this point — always stream the error, never send plain 500
+        if (reply.raw.headersSent) {
+          reply.raw.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `\n\n⚠️ ${errMsg}` } }] })}\n\n`);
+          reply.raw.write("data: [DONE]\n\n");
+          reply.raw.end();
         } else {
-          const errMsg = err instanceof Error ? err.message : "Unknown error";
-          reply.raw.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `\n\n⚠️ An error occurred: ${errMsg}` } }] })}\n\n`);
+          // Last resort: headers not sent yet (very early error before our SSE open)
+          reply.raw.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive", "Access-Control-Allow-Origin": "*" });
+          reply.raw.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `⚠️ ${errMsg}` } }] })}\n\n`);
           reply.raw.write("data: [DONE]\n\n");
           reply.raw.end();
         }

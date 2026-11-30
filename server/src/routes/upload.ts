@@ -85,6 +85,17 @@ export async function uploadRoute(app: FastifyInstance) {
       }
 
       const buffer = await data.toBuffer();
+      const filename = data.filename || "document";
+      const ext = filename.split(".").pop()?.toLowerCase() ?? "";
+
+      // Supported file types
+      const supportedTypes = ["pdf", "txt", "text"];
+      if (!supportedTypes.includes(ext)) {
+        return reply.status(400).send({
+          error: "Unsupported file type",
+          message: `Only PDF and TXT files are supported. Got: .${ext}`,
+        });
+      }
 
       // Setup SSE first so we can report OCR progress
       reply.raw.writeHead(200, {
@@ -95,87 +106,99 @@ export async function uploadRoute(app: FastifyInstance) {
       });
       reply.hijack();
 
-      // Extract text using OCR pipeline with progress reporting
-      const pages = await extractTextFromPDF(buffer, data.filename, (prog) => {
-         reply.raw.write(`data: ${JSON.stringify(prog)}\n\n`);
-      });
+      let pages: { page: number; text: string }[];
+
+      if (ext === "txt" || ext === "text") {
+        // Plain text: treat the whole file as one "page"
+        reply.raw.write(`data: ${JSON.stringify({ status: "extracting", message: "Reading text file..." })}\n\n`);
+        const text = buffer.toString("utf-8").replace(/\r\n/g, "\n").trim();
+        if (!text) {
+          reply.raw.write(`data: ${JSON.stringify({ status: "error", message: "The text file appears to be empty." })}\n\n`);
+          reply.raw.end();
+          return;
+        }
+        pages = [{ page: 1, text }];
+      } else {
+        // PDF: use OCR pipeline with progress reporting
+        pages = await extractTextFromPDF(buffer, filename, (prog) => {
+          reply.raw.write(`data: ${JSON.stringify(prog)}\n\n`);
+        });
+      }
 
       const totalChars = pages.reduce((acc, p) => acc + p.text.length, 0);
       const fullText = pages.map(p => p.text).join("\n");
-      console.log(`[RAG Upload] Extracted Text Length: ${totalChars} characters across ${pages.length} pages.`);
+      console.log(`[RAG Upload] Extracted ${totalChars} chars across ${pages.length} pages from: ${filename}`);
 
-      // ── Step 2: Guardrail Check ─────────────────────────────────────
-      reply.raw.write(`data: ${JSON.stringify({ status: "verifying", message: "Verifying document relevance..." })}\n\n`);
-      const { isAllowed, reason } = await verifyCollegeContent(fullText);
-      
-      if (!isAllowed) {
-        console.warn(`[RAG Upload] REJECTED: ${data.filename}. Reason: ${reason}`);
-        reply.raw.write(`data: ${JSON.stringify({ status: "error", message: reason })}\n\n`);
+      if (totalChars < 50) {
+        reply.raw.write(`data: ${JSON.stringify({ status: "error", message: "No readable text found. The file may be empty or unreadable." })}\n\n`);
         reply.raw.end();
         return;
       }
-      console.log(`[RAG Upload] ALLOWED: ${data.filename}`);
-      // ──────────────────────────────────────────────────────────────
 
-      // Chunk text (per page to preserve page boundaries)
+      // ── Guardrail Check ─────────────────────────────────────────────
+      reply.raw.write(`data: ${JSON.stringify({ status: "verifying", message: "Verifying document relevance..." })}\n\n`);
+      const { isAllowed, reason } = await verifyCollegeContent(fullText);
+
+      if (!isAllowed) {
+        console.warn(`[RAG Upload] REJECTED: ${filename}. Reason: ${reason}`);
+        reply.raw.write(`data: ${JSON.stringify({ status: "error", message: reason ?? "Document is not related to colleges or academics." })}\n\n`);
+        reply.raw.end();
+        return;
+      }
+      console.log(`[RAG Upload] ALLOWED: ${filename}`);
+
+      // ── Chunk text (sliding window per page) ────────────────────────
       const chunkSize = 3000;
       const overlap = 400;
       const chunks: { text: string; page: number }[] = [];
 
       for (const page of pages) {
-        if (page.text.length < 50) continue;
-
-        // Simple sliding window within the page
-        for (let i = 0; i < page.text.length; i += chunkSize - overlap) {
-          const textChunk = page.text.slice(i, i + chunkSize).trim();
-          if (textChunk.length > 100) {
+        // Skip only truly empty pages (< 10 chars), not short ones
+        if (page.text.length < 10) continue;
+        // Add page-number prefix so chunks are always traceable
+        const pagePrefix = `[Page ${page.page}] `;
+        const pageText = pagePrefix + page.text;
+        for (let i = 0; i < pageText.length; i += chunkSize - overlap) {
+          const textChunk = pageText.slice(i, i + chunkSize).trim();
+          if (textChunk.length > 20) {
             chunks.push({ text: textChunk, page: page.page });
           }
         }
       }
 
       if (chunks.length === 0) {
-        throw new Error("No readable text found in this PDF. It might be a scanned image or empty file.");
+        reply.raw.write(`data: ${JSON.stringify({ status: "error", message: "No usable text chunks could be created from this document." })}\n\n`);
+        reply.raw.end();
+        return;
       }
 
-      console.log(`[RAG Upload] Successfully created ${chunks.length} chunks. Starting vectorization and indexing...`);
+      console.log(`[RAG Upload] ${chunks.length} chunks created. Beginning vectorization...`);
       reply.raw.write(`data: ${JSON.stringify({ status: "started", total: chunks.length })}\n\n`);
 
       // ── Client-disconnect guard ─────────────────────────────────────
       let clientAborted = false;
       const onSocketClose = () => {
         clientAborted = true;
-        console.warn(`[RAG Upload] Client disconnected — aborting embedding loop.`);
+        console.warn(`[RAG Upload] Client disconnected — aborting at chunk ${totalIndexed + 1}/${chunks.length}.`);
       };
       reply.raw.socket?.on("close", onSocketClose);
-      // ──────────────────────────────────────────────────────────────
 
-      // ── Parallel batch processing ───────────────────────────────────
-      // Instead of 1 embed + 1 upsert per chunk (553 serial roundtrips),
-      // we embed BATCH_SIZE chunks concurrently and do a single bulk upsert.
-      // At batch=8: 553 chunks → ~70 batches ≈ 8-10x faster.
+      // ── Parallel batch embedding + indexing ─────────────────────────
       const BATCH_SIZE = 8;
       let totalIndexed = 0;
 
       for (let batchStart = 0; batchStart < chunks.length; batchStart += BATCH_SIZE) {
-        // Early exit if client disconnected
-        if (clientAborted) {
-          console.warn(`[RAG Upload] Aborted at chunk ${totalIndexed + 1}/${chunks.length} — client disconnected.`);
-          break;
-        }
+        if (clientAborted) break;
 
         const batch = chunks.slice(batchStart, Math.min(batchStart + BATCH_SIZE, chunks.length));
-
-        // 1. Embed all chunks in this batch
         const embeddings = await getEmbeddings(batch.map(c => c.text));
 
-        // 2. Build all Qdrant points for this batch
         const points = batch.map((chunkObj, j) => ({
           id: crypto.randomUUID(),
           vector: embeddings[j]!,
           payload: {
             text: chunkObj.text,
-            document: data.filename,
+            document: filename,
             page_number: chunkObj.page,
             chunk_index: batchStart + j,
           },
@@ -185,38 +208,35 @@ export async function uploadRoute(app: FastifyInstance) {
         totalIndexed += batch.length;
         reply.raw.write(`data: ${JSON.stringify({ status: "embedding", progress: totalIndexed, total: chunks.length })}\n\n`);
       }
-      // ──────────────────────────────────────────────────────────────
 
-      // Remove listener regardless of how the loop ended
       reply.raw.socket?.off("close", onSocketClose);
 
-      // If client left mid-upload, close cleanly without a done event
       if (clientAborted) {
         reply.raw.end();
         return;
       }
 
-      // Save the original file to uploads folder for previewing
-      const uploadPath = path.join(__dirname, "../../uploads", data.filename);
+      // Save original file for preview
+      const uploadPath = path.join(__dirname, "../../uploads", filename);
       await fs.writeFile(uploadPath, buffer);
 
-      reply.raw.write(`data: ${JSON.stringify({ 
-        status: "done", 
-        message: "PDF processed and embedded", 
+      reply.raw.write(`data: ${JSON.stringify({
+        status: "done",
+        message: "Document processed and indexed",
         chunksCount: chunks.length,
-        fileUrl: `/uploads/${encodeURIComponent(data.filename)}` 
+        fileUrl: `/uploads/${encodeURIComponent(filename)}`,
       })}\n\n`);
       reply.raw.end();
-    } catch (err) {
-      console.error("Upload error:", err);
 
+    } catch (err) {
+      console.error("[RAG Upload] Error:", err);
       if (!reply.raw.headersSent) {
         reply.status(500).send({
           error: "Upload Error",
-          message: err instanceof Error ? err.message : "Failed to process PDF",
+          message: err instanceof Error ? err.message : "Failed to process document",
         });
       } else {
-        reply.raw.write(`data: ${JSON.stringify({ status: "error", message: err instanceof Error ? err.message : "Failed to process PDF" })}\n\n`);
+        reply.raw.write(`data: ${JSON.stringify({ status: "error", message: err instanceof Error ? err.message : "Failed to process document" })}\n\n`);
         reply.raw.end();
       }
     }

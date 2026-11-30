@@ -141,7 +141,7 @@ export default function ShortlistPage() {
                     <div className="flex items-center justify-between sm:justify-end gap-6 border-t sm:border-t-0 pt-4 sm:pt-0 border-slate-100">
                       <div className="text-left sm:text-right">
                         <p className="text-[10px] text-slate-400 uppercase font-semibold">Avg Package</p>
-                        <p className="text-sm sm:text-base font-bold text-slate-900">₹{college.avg_package || "12.5"} LPA</p>
+                        <p className="text-sm sm:text-base font-bold text-slate-900">{college.avg_package ? `₹${college.avg_package} LPA` : "N/A"}</p>
                       </div>
 
                       <div className="flex items-center gap-2">

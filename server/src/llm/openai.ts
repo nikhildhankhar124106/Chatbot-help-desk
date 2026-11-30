@@ -72,7 +72,7 @@ export async function generateStream(messages: ChatMessage[]) {
         stream: true,
         stream_options: { include_usage: true },
         messages,
-        max_tokens: 8192,
+        max_tokens: 4096,
       }),
     },
     300000
@@ -391,9 +391,8 @@ RULES:
             },
             ...messages.slice(-3).map(m => m === messages[messages.length-1] ? { ...m, content: sanitizedInput } : m),
           ],
-          max_tokens: 150,
+          max_tokens: 1024,
           temperature: 0,
-          response_format: { type: "json_object" }
         }),
       }
     );
@@ -410,7 +409,11 @@ RULES:
       totalTokens: usage?.total_tokens,
       metadata: { function: "generateOptimizedQueryAndIntent" },
     });
-    const result = JSON.parse(data.choices?.[0]?.message?.content || "{}");
+    const rawContent = (data.choices?.[0]?.message?.content || "{}")
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```\s*$/i, "")
+      .trim();
+    const result = JSON.parse(rawContent);
     
     return {
       query: result.query || sanitizedInput,

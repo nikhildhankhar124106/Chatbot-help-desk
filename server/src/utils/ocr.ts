@@ -35,6 +35,7 @@ export async function extractTextFromPDF(
     
     const pages: PDFPage[] = [];
     let totalTextLength = 0;
+    let emptyPages = 0;
 
     for (let i = 1; i <= numPages; i++) {
       const page = await doc.getPage(i);
@@ -45,26 +46,55 @@ export async function extractTextFromPDF(
       if (pageText) {
         pages.push({ page: i, text: pageText });
         totalTextLength += pageText.length;
+      } else {
+        // Count pages that produced no text (likely scanned/image-only pages)
+        emptyPages++;
       }
     }
 
-    // If we extracted a reasonable amount of text, return it
-    if (totalTextLength > 200) {
-      console.log(`[OCR] pdfjs-dist parse successful for ${filename} (${totalTextLength} chars, ${pages.length} pages)`);
+    // Only trust pdfjs result if it captured text from MOST pages
+    // (if >40% of pages are empty, the PDF is likely scanned and needs OCR)
+    const emptyRatio = numPages > 0 ? emptyPages / numPages : 0;
+    if (totalTextLength > 200 && emptyRatio < 0.4) {
+      console.log(`[OCR] pdfjs-dist parse successful for ${filename} (${totalTextLength} chars, ${pages.length}/${numPages} pages with text, ${emptyPages} empty)`);
       return pages;
+    }
+
+    if (emptyRatio >= 0.4) {
+      console.log(`[OCR] pdfjs-dist: ${emptyPages}/${numPages} pages were empty (${Math.round(emptyRatio*100)}%) — likely scanned PDF, falling through to OCR.`);
     }
   } catch (err) {
     console.warn(`[OCR] pdfjs-dist failed on ${filename}, trying pdf-parse fallback.`, (err as Error).message);
   }
 
-  // ── Step 2: Try basic pdf-parse (fast, good for simple text PDFs) ──
+  // ── Step 2: Try basic pdf-parse (preserves page info via options) ──
   try {
-    const result = await pdfParse(buffer);
+    // Use pdf-parse's pagerender option to capture text per-page
+    const pageTexts: string[] = [];
+    const options = {
+      pagerender: (pageData: any): Promise<string> => {
+        return pageData.getTextContent().then((content: any) => {
+          const text = content.items.map((item: any) => item.str).join(" ").trim();
+          pageTexts.push(text);
+          return text;
+        });
+      }
+    };
+
+    const result = await pdfParse(buffer, options);
     const extractedText = (result.text || "").replace(/\s+/g, " ").trim();
-    
+
+    if (extractedText.length > 200 && pageTexts.length > 0) {
+      console.log(`[OCR] pdf-parse fallback successful for ${filename} (${extractedText.length} chars, ${pageTexts.length} pages)`);
+      // Return per-page data with actual page numbers
+      return pageTexts
+        .map((text, idx) => ({ page: idx + 1, text: text.replace(/\s+/g, " ").trim() }))
+        .filter(p => p.text.length > 0);
+    }
+
+    // No per-page data — fall back to single blob
     if (extractedText.length > 200) {
-      console.log(`[OCR] pdf-parse fallback successful for ${filename} (${extractedText.length} chars)`);
-      // pdf-parse doesn't have page info, so we return as a single "page 0"
+      console.log(`[OCR] pdf-parse fallback (single page) for ${filename} (${extractedText.length} chars)`);
       return [{ page: 1, text: extractedText }];
     }
   } catch (err) {

@@ -22,8 +22,8 @@ if (projectId && clientEmail && privateKey) {
     console.error("❌ Failed to initialize Firebase Admin SDK:", error);
   }
 } else {
-  console.warn(
-    "⚠️ Firebase configuration missing in environment variables. Firebase auth verification will fail unless local mock is active."
+  console.info(
+    "ℹ️  Firebase Admin not configured — running in local auth mode (no FIREBASE_PROJECT_ID/CLIENT_EMAIL/PRIVATE_KEY in .env). This is fine for local development."
   );
 }
 

@@ -41,7 +41,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Check whether Firebase API key is real or placeholder
   const isRealFirebaseConfig = Boolean(
     process.env.NEXT_PUBLIC_FIREBASE_API_KEY &&
-    !process.env.NEXT_PUBLIC_FIREBASE_API_KEY.includes("Dummy")
+    !process.env.NEXT_PUBLIC_FIREBASE_API_KEY.includes("Dummy") &&
+    !process.env.NEXT_PUBLIC_FIREBASE_API_KEY.includes("dummy") &&
+    process.env.NEXT_PUBLIC_FIREBASE_API_KEY.length > 20
   );
 
   useEffect(() => {
@@ -113,23 +115,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const loginWithGoogle = async () => {
-    if (isRealFirebaseConfig) {
-      try {
-        await signInWithPopup(auth, googleProvider);
-        return;
-      } catch (err: any) {
-        console.warn("Firebase Google login failed, using local session:", err?.message);
-      }
+    if (!isRealFirebaseConfig) {
+      throw new Error("Google sign-in is not available. Please use email and password.");
     }
-
-    // Local fallback for seamless development/testing without Firebase setup
-    const localUser: AuthUser = {
-      uid: "google_" + Date.now(),
-      email: "student@unibot.ai",
-      displayName: "UniBot Student",
-      photoURL: null,
-    };
-    saveLocalSession(localUser);
+    const result = await signInWithPopup(auth, googleProvider);
+    if (!result.user) throw new Error("Google sign-in returned no user.");
   };
 
   const loginWithEmail = async (email: string, password: string) => {
@@ -138,44 +128,51 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await signInWithEmailAndPassword(auth, email, password);
         return;
       } catch (err: any) {
-        // If it's not an invalid API key, let normal invalid credential errors bubble
-        if (!err?.message?.includes("api-key")) {
+        // Let real credential errors (wrong password, no account) surface to the user
+        if (!err?.message?.includes("api-key") && !err?.message?.includes("API key")) {
+          // Map Firebase error codes to friendly messages
+          const code = err?.code || "";
+          if (code === "auth/user-not-found" || code === "auth/invalid-credential") {
+            throw new Error("No account found with this email. Please register first.");
+          }
+          if (code === "auth/wrong-password") {
+            throw new Error("Incorrect password. Please try again.");
+          }
+          if (code === "auth/too-many-requests") {
+            throw new Error("Too many failed attempts. Please wait a moment and try again.");
+          }
           throw err;
         }
+        // Falls through to local fallback when API key is invalid/missing
       }
     }
 
-    // Local fallback: verify against local registered users or create session
+    // Local fallback: verify against localStorage registered users
+    let storedUsers: any[] = [];
     try {
       const storedUsersRaw = localStorage.getItem(LOCAL_STORAGE_USERS_KEY);
-      const storedUsers: any[] = storedUsersRaw ? JSON.parse(storedUsersRaw) : [];
-      const found = storedUsers.find((u) => u.email.toLowerCase() === email.toLowerCase());
-
-      if (found) {
-        if (found.password && found.password !== password) {
-          throw new Error("Invalid password. Please check your credentials.");
-        }
-        const u: AuthUser = {
-          uid: found.uid || "local_" + Date.now(),
-          email: found.email,
-          displayName: found.displayName || found.name || email.split("@")[0],
-          photoURL: null,
-        };
-        saveLocalSession(u);
-        return;
-      }
-    } catch (e: any) {
-      if (e.message?.includes("Invalid password")) throw e;
+      storedUsers = storedUsersRaw ? JSON.parse(storedUsersRaw) : [];
+    } catch {
+      storedUsers = [];
     }
 
-    // If not found in stored users, create fresh session
-    const localUser: AuthUser = {
-      uid: "local_" + Date.now(),
-      email,
-      displayName: email.split("@")[0],
-      photoURL: null,
-    };
-    saveLocalSession(localUser);
+    const found = storedUsers.find((u) => u.email.toLowerCase() === email.toLowerCase());
+    if (found) {
+      if (found.password && found.password !== password) {
+        throw new Error("Invalid password. Please check your credentials.");
+      }
+      const u: AuthUser = {
+        uid: found.uid || "local_" + Date.now(),
+        email: found.email,
+        displayName: found.displayName || found.name || email.split("@")[0],
+        photoURL: null,
+      };
+      saveLocalSession(u);
+      return;
+    }
+
+    // No registered user found — throw instead of silently creating a session
+    throw new Error("No account found with this email. Please register first.");
   };
 
   const registerWithEmail = async (email: string, password: string, name: string) => {
@@ -196,14 +193,38 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return;
         }
       } catch (err: any) {
-        // If it's a real Firebase error like email-already-in-use, throw it
-        if (!err?.message?.includes("api-key")) {
+        if (!err?.message?.includes("api-key") && !err?.message?.includes("API key")) {
+          // Map Firebase error codes to friendly messages
+          const code = err?.code || "";
+          if (code === "auth/email-already-in-use") {
+            throw new Error("An account with this email already exists. Please sign in instead.");
+          }
+          if (code === "auth/weak-password") {
+            throw new Error("Password must be at least 6 characters.");
+          }
+          if (code === "auth/invalid-email") {
+            throw new Error("Please enter a valid email address.");
+          }
           throw err;
         }
+        // Falls through to local fallback when API key is invalid/missing
       }
     }
 
-    // Fallback: save to localStorage registered users & immediately log in
+    // Local fallback: check for duplicate email first
+    let storedUsers: any[] = [];
+    try {
+      const storedUsersRaw = localStorage.getItem(LOCAL_STORAGE_USERS_KEY);
+      storedUsers = storedUsersRaw ? JSON.parse(storedUsersRaw) : [];
+    } catch {
+      storedUsers = [];
+    }
+
+    const existing = storedUsers.find((u) => u.email.toLowerCase() === email.toLowerCase());
+    if (existing) {
+      throw new Error("An account with this email already exists. Please sign in instead.");
+    }
+
     const newUser = {
       uid: "user_" + Date.now(),
       email,
@@ -211,11 +232,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       name,
       displayName: name,
     };
-
+    storedUsers.push(newUser);
     try {
-      const storedUsersRaw = localStorage.getItem(LOCAL_STORAGE_USERS_KEY);
-      const storedUsers: any[] = storedUsersRaw ? JSON.parse(storedUsersRaw) : [];
-      storedUsers.push(newUser);
       localStorage.setItem(LOCAL_STORAGE_USERS_KEY, JSON.stringify(storedUsers));
     } catch {}
 

@@ -119,51 +119,19 @@ export default function PredictorPage() {
         body: JSON.stringify(finalParams),
       });
 
-      if (!res.ok) throw new Error("Failed to fetch predictions");
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error || `Server error (HTTP ${res.status}). Please try again.`);
+      }
       const data = await res.json();
       setResults(data.predictions || []);
-    } catch (error) {
-      console.warn("Prediction service notice:", error);
-      // Fallback realistic demo response for rich UI interaction if backend is offline
-      setResults([
-        {
-          college: "National Institute of Technology (NIT) Trichy",
-          status: "High",
-          overall_probability: 88,
-          location: "Tiruchirappalli, Tamil Nadu",
-          fees: "₹1.8L / year",
-          placements: "Average Package: ₹15.8 LPA. Top recruiters include Google, Microsoft, Morgan Stanley.",
-          courses: [
-            { name: "Computer Science & Engineering", probability: 82, cutoff: "3,400" },
-            { name: "Electrical & Electronics Engineering", probability: 91, cutoff: "6,200" },
-            { name: "Mechanical Engineering", probability: 94, cutoff: "9,800" },
-          ],
-        },
-        {
-          college: "National Institute of Technology Karnataka (NITK) Surathkal",
-          status: "Moderate",
-          overall_probability: 74,
-          location: "Surathkal, Karnataka",
-          fees: "₹1.9L / year",
-          placements: "Average Package: ₹14.5 LPA. Leading placement records in CSE and IT.",
-          courses: [
-            { name: "Information Technology", probability: 70, cutoff: "4,100" },
-            { name: "Electronics & Communication", probability: 76, cutoff: "5,800" },
-          ],
-        },
-        {
-          college: "Birla Institute of Technology and Science (BITS) Pilani",
-          status: "Reach",
-          overall_probability: 58,
-          location: "Pilani, Rajasthan",
-          fees: "₹5.5L / year",
-          placements: "Average Package: ₹20.5 LPA. Exceptional global alumni network and zero attendance policy.",
-          courses: [
-            { name: "B.E. Computer Science", probability: 54, cutoff: "318 BITSAT" },
-            { name: "B.E. Electronics & Instrumentation", probability: 64, cutoff: "280 BITSAT" },
-          ],
-        },
-      ]);
+      if (!data.predictions || data.predictions.length === 0) {
+        throw new Error("No predictions returned. The AI could not find matching institutions for your profile.");
+      }
+    } catch (error: any) {
+      console.warn("Prediction service error:", error);
+      setResults(null);
+      alert(error?.message || "Failed to generate predictions. Please check your inputs and try again.");
     } finally {
       setLoading(false);
     }

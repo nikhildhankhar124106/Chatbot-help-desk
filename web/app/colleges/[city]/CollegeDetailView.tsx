@@ -219,19 +219,19 @@ export default function CollegeDetailView({
   useEffect(() => {
     const triggerSync = async () => {
       try {
-        const res = await fetch(`${API_URL}/api/colleges/${toSlug(localCollege.college)}`);
+        const res = await fetch(`${API_URL}/colleges/${toSlug(localCollege.college)}`);
         const data = await res.json();
         
         if (data.syncRequired) {
           setIsSyncing(true);
-          await fetch(`${API_URL}/api/rankings/sync`, {
+          await fetch(`${API_URL}/rankings/sync`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ college: localCollege.college })
           });
           
           setTimeout(async () => {
-            const freshRes = await fetch(`${API_URL}/api/colleges/${toSlug(localCollege.college)}`);
+            const freshRes = await fetch(`${API_URL}/colleges/${toSlug(localCollege.college)}`);
             const freshData = await freshRes.json();
             if (freshData.college) {
               setLocalCollege(freshData.college);

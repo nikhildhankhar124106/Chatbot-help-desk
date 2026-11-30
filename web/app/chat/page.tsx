@@ -188,6 +188,7 @@ function ChatContent() {
     }
 
     const userMessage: Message = { role: "user", content: textToSend };
+    const updatedMessages = [...messages, userMessage];
     setMessages((prev) => [...prev, userMessage, { role: "assistant", content: "" }]);
     setInput("");
     setIsLoading(true);
@@ -204,7 +205,15 @@ function ChatContent() {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          messages: [...messages, { role: "user", content: finalPrompt }],
+          // Send full history (including ATTACHMENT markers) so the backend can
+          // extract activeDocuments for RAG filtering
+          messages: updatedMessages.map(m =>
+            m.role === "user" && m.content.startsWith("ATTACHMENT|")
+              ? m  // keep ATTACHMENT markers intact for backend activeDocuments extraction
+              : m.role === "user" && m === userMessage
+              ? { role: "user", content: finalPrompt }  // use finalPrompt for the current message
+              : m
+          ),
           mode: chatMode,
           ...(webPdfFilename ? { pdfFilename: webPdfFilename } : {}),
           ...(chatMode === "compare" && colleges.length > 0 ? { colleges } : {}),
@@ -279,37 +288,112 @@ function ChatContent() {
     if (!file) return;
 
     setIsUploading(true);
-    setUploadProgress(15);
-    setUploadProgressText("Extracting PDF content...");
+    setUploadProgress(5);
+    setUploadProgressText("Uploading document...");
+
+    const formData = new FormData();
+    formData.append("file", file);
 
     try {
-      const formData = new FormData();
-      formData.append("file", file);
-
-      setUploadProgress(45);
-      const res = await fetch(`${API_URL}/upload-pdf`, {
+      const res = await fetch(`${API_URL}/upload`, {
         method: "POST",
         body: formData,
       });
 
-      setUploadProgress(85);
-      if (res.ok) {
-        const data = await res.json();
-        setWebPdfFilename(data.filename || file.name);
-        setUploadProgress(100);
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: "assistant",
-            content: `📄 **${file.name}** has been indexed successfully. You can now ask any questions about admissions, fees, or courses in this document.`,
-          },
-        ]);
+      if (!res.ok || !res.body) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.message || `Upload failed (HTTP ${res.status})`);
       }
-    } catch (err) {
-      console.warn("Upload failed:", err);
+
+      // The /upload endpoint streams SSE progress events
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let uploadedFilename = file.name;
+      let done = false;
+
+      while (!done) {
+        const { value, done: streamDone } = await reader.read();
+        done = streamDone;
+        if (value) buffer += decoder.decode(value, { stream: true });
+
+        // Process all complete SSE lines in the buffer
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const jsonStr = trimmed.slice(5).trim();
+          if (!jsonStr) continue;
+
+          try {
+            const event = JSON.parse(jsonStr);
+            const { status, progress, total, message, chunksCount, fileUrl } = event;
+
+            if (status === "ocr_converting") {
+              setUploadProgressText("Converting PDF pages to images for OCR...");
+              setUploadProgress(10);
+            } else if (status === "ocr_processing") {
+              const pct = total > 0 ? Math.round((progress / total) * 30) : 15;
+              setUploadProgressText(`OCR scanning page ${progress}/${total}...`);
+              setUploadProgress(10 + pct);
+            } else if (status === "verifying") {
+              setUploadProgressText("Verifying document relevance...");
+              setUploadProgress(42);
+            } else if (status === "started") {
+              setUploadProgressText(`Embedding ${total} chunks into vector DB...`);
+              setUploadProgress(50);
+            } else if (status === "embedding") {
+              const pct = total > 0 ? Math.round((progress / total) * 45) : 0;
+              setUploadProgressText(`Indexing chunk ${progress}/${total}...`);
+              setUploadProgress(50 + pct);
+            } else if (status === "done") {
+              uploadedFilename = fileUrl
+                ? decodeURIComponent(fileUrl.split("/").pop() ?? file.name)
+                : file.name;
+              setUploadProgress(100);
+              setUploadProgressText("Done!");
+
+              // Store filename so chat route knows which doc to filter
+              setWebPdfFilename(uploadedFilename);
+
+              // Inject a hidden ATTACHMENT marker into history so the backend
+              // RAG filter (activeDocuments) picks up this file on subsequent queries
+              setMessages((prev) => [
+                ...prev,
+                {
+                  role: "user",
+                  content: `ATTACHMENT|${uploadedFilename}|uploaded`,
+                },
+                {
+                  role: "assistant",
+                  content: `📄 **${file.name}** has been indexed successfully (${chunksCount ?? "?"} chunks embedded).\n\nYou can now ask questions about anything in this document — admissions, fees, courses, cutoffs, etc.`,
+                },
+              ]);
+            } else if (status === "error") {
+              throw new Error(message || "Upload processing failed");
+            }
+          } catch (parseErr: any) {
+            // If the JSON contained a thrown error re-throw it
+            if (parseErr?.message && parseErr.message !== "Unexpected end of JSON input") {
+              throw parseErr;
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      console.error("Upload failed:", err);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: "assistant",
+          content: `❌ **Upload failed:** ${err?.message || "Unknown error"}. Please try again with a valid PDF file.`,
+        },
+      ]);
     } finally {
       setIsUploading(false);
-      setUploadProgress(0);
+      setTimeout(() => setUploadProgress(0), 1500);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
@@ -417,7 +501,12 @@ function ChatContent() {
               <FileText size={12} />
               <span className="max-w-[100px] truncate">{webPdfFilename}</span>
               <button
-                onClick={() => setWebPdfFilename(null)}
+                onClick={() => {
+                  // Clear filename AND remove all ATTACHMENT marker messages so
+                  // the backend stops treating this as a RAG session
+                  setWebPdfFilename(null);
+                  setMessages(prev => prev.filter(m => !m.content.startsWith("ATTACHMENT|")));
+                }}
                 className="hover:text-rose-600 ml-0.5"
               >
                 <X size={12} />
@@ -463,7 +552,7 @@ function ChatContent() {
 
           {/* Reset / New Chat */}
           <button
-            onClick={() => setMessages([])}
+            onClick={() => { setMessages([]); setWebPdfFilename(null); }}
             className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
             title="Start fresh conversation"
           >
@@ -517,6 +606,9 @@ function ChatContent() {
           ) : (
             messages.map((msg, idx) => {
               const isUser = msg.role === "user";
+              // Hide ATTACHMENT marker messages — they are metadata for RAG, not for display
+              const isAttachment = isUser && msg.content.startsWith("ATTACHMENT|");
+              if (isAttachment) return null;
               return (
                 <div
                   key={idx}
@@ -727,7 +819,7 @@ function ChatContent() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".pdf"
+        accept=".pdf,.txt,.text"
         onChange={handleFileUpload}
         className="hidden"
       />

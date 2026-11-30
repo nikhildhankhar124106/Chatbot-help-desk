@@ -5,7 +5,7 @@
 export async function fetchWithTimeout(
   url: string,
   options: any,
-  timeout = 8000
+  timeout = 30000
 ) {
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeout);
