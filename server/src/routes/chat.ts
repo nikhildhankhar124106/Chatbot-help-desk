@@ -320,7 +320,7 @@ Please ask me anything in these areas and I'll be happy to help!`;
         }
       }
 
-      // 2. Extract active document contexts from history
+      // 2. Extract active document contexts from history (and fallback to body.pdfFilename)
       let activeDocuments: string[] = [];
       for (let i = history.length - 1; i >= 0; i--) {
         const msg = history[i];
@@ -332,6 +332,9 @@ Please ask me anything in these areas and I'll be happy to help!`;
             }
           }
         }
+      }
+      if (body.pdfFilename?.trim() && !activeDocuments.includes(body.pdfFilename.trim())) {
+        activeDocuments.push(body.pdfFilename.trim());
       }
 
       // 3. ── Retrieval with Cache ──────────────────────────────────────────────
@@ -390,54 +393,108 @@ Please ask me anything in these areas and I'll be happy to help!`;
             // 3. PDF vector + keyword search (only if documents are uploaded)
             (async () => {
               if (activeDocuments.length === 0) return [];
+              const k = 60; // RRF constant
+              const scores: Record<string, { score: number; point: any }> = {};
+              const docOnlyFilter = { must: [{ key: "document", match: { any: activeDocuments } }] };
+
+              let vectorRes: any[] = [];
+              let keywordPoints: any[] = [];
+
+              // 3a. Dense Vector Search (skip if embedding is all-zero fallback)
               try {
-                const k = 60; // RRF constant
-                const scores: Record<string, { score: number; point: any }> = {};
-
                 const queryEmbedding = await getEmbedding(queryVariants[0]!);
-
-                const vectorRes = await qdrant.search("college_docs", {
-                  vector: queryEmbedding,
-                  limit: 15,
-                  filter: { must: [{ key: "document", match: { any: activeDocuments } }] }
-                });
-
-                const keywordRes = await qdrant.scroll("college_docs", {
-                  limit: 10,
-                  filter: {
-                    must: [
-                      { key: "document", match: { any: activeDocuments } },
-                      { key: "text", match: { text: queryVariants[0]! } }
-                    ]
-                  }
-                });
-
-                vectorRes.forEach((r, rank) => {
-                  const id = String(r.id);
-                  if (!scores[id]) scores[id] = { score: 0, point: r };
-                  scores[id].score += 1 / (k + rank + 1);
-                });
-
-                keywordRes.points.forEach((r, rank) => {
-                  const id = String(r.id);
-                  if (!scores[id]) scores[id] = { score: 0, point: r };
-                  scores[id].score += 1 / (k + rank + 1);
-                });
-
-                const combined = Object.values(scores)
-                  .sort((a, b) => b.score - a.score)
-                  .map(s => s.point);
-
-                const rankedResults = combined.length > 3
-                  ? await reRankChunks(queryVariants[0]!, combined.slice(0, 15))
-                  : combined;
-
-                const filtered = rankedResults.filter((r: any) => (r.rerank_score || 0) >= 4).slice(0, 6);
-                return filtered.length > 0 ? filtered : rankedResults.slice(0, 3);
+                const hasNonZeroEmbedding = queryEmbedding.some(v => v !== 0);
+                if (hasNonZeroEmbedding) {
+                  vectorRes = await qdrant.search("college_docs", {
+                    vector: queryEmbedding,
+                    limit: 30,
+                    filter: docOnlyFilter,
+                  });
+                } else {
+                  console.warn("[PDF Search] Embedding returned zero vector — skipping dense vector search, using keyword/scroll fallback.");
+                }
               } catch (e) {
-                console.warn("[PDF Search] Failed:", e);
+                console.warn("[PDF Search] Vector search failed:", (e as Error).message);
+              }
+
+              // 3b. Keyword Search (isolated so missing text index never discards vectorRes)
+              // Extract meaningful terms (strip stop words) so Qdrant's AND text match finds acronyms/terms like "PST"
+              const stopWords = new Set(["what", "is", "are", "the", "in", "on", "at", "of", "for", "to", "a", "an", "and", "or", "tell", "me", "about", "this", "that", "pdf", "document", "file", "from", "with", "how", "why", "when", "where", "which", "who", "can", "you", "explain", "describe"]);
+              const strippedTerms = currentInput
+                .toLowerCase()
+                .replace(/[^\w\s]/g, " ")
+                .split(/\s+/)
+                .filter(w => w.length >= 2 && !stopWords.has(w))
+                .join(" ");
+              const keywordQueries = Array.from(new Set([strippedTerms, currentInput, queryVariants[0]!].filter(Boolean)));
+              for (const kwQuery of keywordQueries) {
+                try {
+                  const keywordRes = await qdrant.scroll("college_docs", {
+                    limit: 20,
+                    filter: {
+                      must: [
+                        { key: "document", match: { any: activeDocuments } },
+                        { key: "text", match: { text: kwQuery } }
+                      ]
+                    }
+                  });
+                  if (keywordRes.points?.length) {
+                    keywordPoints.push(...keywordRes.points);
+                    break;
+                  }
+                } catch (e) {
+                  console.warn("[PDF Search] Keyword scroll failed:", (e as Error).message);
+                  break;
+                }
+              }
+
+              // Deduplicate by content key so re-uploaded duplicate points never crowd out distinct pages
+              const getChunkKey = (r: any) =>
+                `${r.payload?.document || ""}:${r.payload?.page_number ?? ""}:${String(r.payload?.text || "").slice(0, 120)}`;
+
+              vectorRes.forEach((r, rank) => {
+                const key = getChunkKey(r);
+                if (!scores[key]) scores[key] = { score: 0, point: r };
+                scores[key].score += 1 / (k + rank + 1);
+              });
+
+              keywordPoints.forEach((r, rank) => {
+                const key = getChunkKey(r);
+                if (!scores[key]) scores[key] = { score: 0, point: r };
+                scores[key].score += 1 / (k + rank + 1);
+              });
+
+              let combined = Object.values(scores)
+                .sort((a, b) => b.score - a.score)
+                .map(s => s.point);
+
+              // 3c. Fallback: if both vector and keyword returned 0, scroll chunks directly by document name
+              if (combined.length === 0) {
+                try {
+                  const fallbackRes = await qdrant.scroll("college_docs", {
+                    limit: 8,
+                    filter: docOnlyFilter,
+                  });
+                  combined = fallbackRes.points || [];
+                  console.log(`[PDF Search] Fallback document scroll returned ${combined.length} chunks for ${JSON.stringify(activeDocuments)}`);
+                } catch (e) {
+                  console.warn("[PDF Search] Fallback document scroll failed:", (e as Error).message);
+                }
+              }
+
+              if (combined.length === 0) {
+                console.warn(`[PDF Search] ⚠️ 0 chunks retrieved for activeDocuments=${JSON.stringify(activeDocuments)}`);
                 return [];
               }
+
+              const rankedResults = combined.length > 3
+                ? await reRankChunks(queryVariants[0]!, combined.slice(0, 15))
+                : combined;
+
+              const filtered = rankedResults.filter((r: any) => (r.rerank_score || 0) >= 4).slice(0, 6);
+              const finalDocs = filtered.length > 0 ? filtered : rankedResults.slice(0, 4);
+              console.log(`[PDF Search] ✅ Retrieved ${finalDocs.length} chunks (vector=${vectorRes.length}, keyword=${keywordPoints.length}) for ${JSON.stringify(activeDocuments)}`);
+              return finalDocs;
             })()
           ]);
 
@@ -495,7 +552,7 @@ Please ask me anything in these areas and I'll be happy to help!`;
             chunk: r.payload?.chunk_index,
             page: r.payload?.page_number
           });
-          return `[Source ID: ${id}] [PDF Source — Document: ${r.payload?.document}, Page: ${r.payload?.page_number || "N/A"}] ${(r.payload?.text || "").slice(0, 1200)}`;
+          return `[Source ID: ${id}] [PDF Source — Document: ${r.payload?.document}, Page: ${r.payload?.page_number || "N/A"}] ${(r.payload?.text || "").slice(0, 3000)}`;
         })
         .filter(Boolean)
         .join("\n\n");
@@ -513,13 +570,17 @@ Please ask me anything in these areas and I'll be happy to help!`;
       let context = "";
 
       if (mode === "research") {
-        const webSection = `LIVE WEB SEARCH RESULTS (Primary Source — cite these):\n${webContext || "EMPTY (No relevant web results found)"}`;
-        const pdfSection = hasPdfDocs
-          ? `\n\nUPLOADED PDF DOCUMENTS (Supplementary Source — use for specific document questions):\n${localContext}`
-          : hasPdfContext
-          ? `\n\nBACKGROUND PDF CONTEXT (use for college name/program identification):\n${body.pdfContext!.slice(0, 2500)}`
-          : "";
-        context = webSection + pdfSection;
+        if (hasPdfDocs) {
+          const pdfSection = `UPLOADED PDF DOCUMENTS (PRIMARY SOURCE — answer from this first with exact details and cite [Source ID: X]):\n${localContext}`;
+          const webSection = `\n\nLIVE WEB SEARCH RESULTS (Supplementary Source — use only if the uploaded document does not cover the question):\n${webContext || "EMPTY (No relevant web results found)"}`;
+          context = pdfSection + webSection;
+        } else {
+          const webSection = `LIVE WEB SEARCH RESULTS (Primary Source — cite these):\n${webContext || "EMPTY (No relevant web results found)"}`;
+          const pdfSection = hasPdfContext && body.pdfContext
+            ? `\n\nBACKGROUND PDF CONTEXT (use for college name/program identification):\n${body.pdfContext.slice(0, 2500)}`
+            : "";
+          context = webSection + pdfSection;
+        }
       } else {
         context = `LIVE WEB SEARCH RESULTS (Primary Source — cite these):\n${webContext || "EMPTY (No relevant web results found)"}`;
       }
@@ -565,7 +626,7 @@ Output format rules (FOLLOW EXACTLY):
 
 5. Never truncate. Write the full answer, complete every sentence and every table row.
 
-${mode === "research" ? "Use web results. If sparse, add (General knowledge)." : ""}
+${mode === "research" ? (hasPdfDocs ? "PRIORITIZE the UPLOADED PDF DOCUMENTS above all else. Answer with exact facts, names, acronyms, and details from the uploaded document and cite [Source ID: X]. If the uploaded document defines a term or acronym, use ONLY the document's definition and ignore conflicting web results. Only fall back to web results if the uploaded document does not contain the answer." : "Use web results. If sparse, add (General knowledge).") : ""}
 ${mode === "compare" ? `Compare: ${compareColleges.join(" | ")}. Start with a brief intro paragraph. Then for EACH college, create a section starting with "### [College Name]" containing a metrics table with fees, ranking, placements, and key details. End with "## 🏆 Our Recommendation". Every college MUST have its own ### heading section.` : ""}
 ${rankingsContext ? `NIRF data: [NIRF 2024].` : ""}
 ${context}
@@ -657,8 +718,9 @@ ${respondInstruction || ""}`,
       assistantReply = outputCheck.finalResponse;
       // ── END OUTPUT GUARDRAILS ───────────────────────────────────────
 
-      // 6. Append Sources Section (Only sources that were actually cited)
+      // 6. Append Sources Section (Always include retrieved PDF sources so RAG usage is verifiable, plus cited web sources)
       const usedSources = sources.filter(s => {
+        if (s.type === "pdf") return true;
         const regex = new RegExp(`\\[(Source ID:\\s*)?${s.id}\\]`, 'i');
         return regex.test(assistantReply);
       });

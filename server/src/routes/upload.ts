@@ -175,6 +175,16 @@ export async function uploadRoute(app: FastifyInstance) {
       console.log(`[RAG Upload] ${chunks.length} chunks created. Beginning vectorization...`);
       reply.raw.write(`data: ${JSON.stringify({ status: "started", total: chunks.length })}\n\n`);
 
+      // Remove any previous vectors for the same filename so re-uploads never create duplicates
+      try {
+        await qdrant.delete("college_docs", {
+          wait: true,
+          filter: { must: [{ key: "document", match: { value: filename } }] },
+        });
+      } catch (delErr) {
+        console.warn(`[RAG Upload] Could not clear old vectors for "${filename}":`, (delErr as Error).message);
+      }
+
       // ── Client-disconnect guard ─────────────────────────────────────
       let clientAborted = false;
       const onSocketClose = () => {

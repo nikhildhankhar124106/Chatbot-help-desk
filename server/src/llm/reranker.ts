@@ -14,7 +14,7 @@ export async function reRankChunks(query: string, chunks: any[]): Promise<any[]>
 
   console.log(`[RAG Re-ranker] Re-ranking ${chunks.length} chunks for query: "${query}"`);
 
-  const CHUNK_PREVIEW_LEN = 300;
+  const CHUNK_PREVIEW_LEN = 1500;
   const chunkItems = chunks
     .map((c, i) => {
       const text = (c.payload?.text || c.text || "").slice(0, CHUNK_PREVIEW_LEN);

@@ -104,27 +104,26 @@ async function initVectorDB() {
     console.log("Vector DB: 'college_news' collection created.");
   }
 
-  // Ensure payload indexes exist (safe to call even if they already exist)
-  try {
-    await qdrant.createPayloadIndex("college_docs", {
-      field_name: "document",
-      field_schema: "keyword",
-      wait: true,
-    });
-    await qdrant.createPayloadIndex("college_docs", {
-      field_name: "text",
-      field_schema: "text",
-      wait: true,
-    });
-    await qdrant.createPayloadIndex("college_news", {
-      field_name: "source",
-      field_schema: "keyword",
-      wait: true,
-    });
-    console.log("Vector DB Initialized: Payload indexes ensured.");
-  } catch (e) {
-    console.warn("Notice: One or more payload indexes could not be created (they may already exist).");
+  // Ensure payload indexes exist individually (so one existing/failing index doesn't skip others)
+  const indexes: Array<{ collection: string; field_name: string; field_schema: "keyword" | "text" }> = [
+    { collection: "college_docs", field_name: "document", field_schema: "keyword" },
+    { collection: "college_docs", field_name: "text", field_schema: "text" },
+    { collection: "college_docs", field_name: "source", field_schema: "keyword" },
+    { collection: "college_news", field_name: "source", field_schema: "keyword" },
+  ];
+
+  for (const idx of indexes) {
+    try {
+      await qdrant.createPayloadIndex(idx.collection, {
+        field_name: idx.field_name,
+        field_schema: idx.field_schema,
+        wait: true,
+      });
+    } catch (e) {
+      console.warn(`Notice: Payload index ${idx.collection}.${idx.field_name} (${idx.field_schema}) skipped:`, (e as Error).message);
+    }
   }
+  console.log("Vector DB Initialized: Payload indexes ensured.");
 }
 
 // ── Readiness tracking ──────────────────────────────────────────────
@@ -157,6 +156,40 @@ try {
 // ── Health Check ────────────────────────────────────────────────────
 app.get("/health", async () => {
   return { status: "ok", timestamp: new Date().toISOString() };
+});
+
+// ── RAG Diagnostics Health Check ────────────────────────────────────
+app.get("/health/rag", async (_req, reply) => {
+  const embeddingProvider = process.env.OPENROUTER_API_KEY
+    ? "openrouter"
+    : process.env.OPENAI_API_KEY
+    ? "openai"
+    : process.env.GEMINI_API_KEY
+    ? "gemini"
+    : "none";
+
+  try {
+    const info = await qdrant.getCollection("college_docs");
+    const payloadSchema = info.payload_schema ? Object.keys(info.payload_schema) : [];
+    return {
+      status: "ok",
+      qdrantUrlConfigured: Boolean(process.env.QDRANT_URL),
+      collection: "college_docs",
+      pointsCount: info.points_count ?? 0,
+      indexedVectorsCount: info.indexed_vectors_count ?? 0,
+      payloadIndexes: payloadSchema,
+      embeddingProvider,
+      ready: isReady,
+    };
+  } catch (err) {
+    return reply.status(503).send({
+      status: "degraded",
+      qdrantUrlConfigured: Boolean(process.env.QDRANT_URL),
+      error: err instanceof Error ? err.message : "Failed to query Qdrant",
+      embeddingProvider,
+      ready: isReady,
+    });
+  }
 });
 
 // ── Readiness Check ─────────────────────────────────────────────────

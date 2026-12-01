@@ -658,7 +658,7 @@ function ChatContent() {
 
                     <div className="prose-premium prose-sm max-w-none text-sm leading-relaxed">
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                        {msg.content}
+                        {msg.content.replace(/\[SOURCE_META:[\s\S]*?\]/g, "").trim()}
                       </ReactMarkdown>
                     </div>
                   </div>
